@@ -16,10 +16,13 @@ from a2a.types import (
     SendMessageResponse,
     SendMessageSuccessResponse,
     Task,
+    TaskState,
     TextPart,
 )
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
+from x402_a2a import x402Utils
+from x402_a2a.types import PaymentStatus
 
 from mcp_a2a_gateway.agent_manager import AgentInfo, AgentManager
 
@@ -53,6 +56,15 @@ class StoredTask(BaseModel):
     result: Optional[Dict[str, Any]] = Field(
         None, description="The final result of the task, if completed."
     )
+    payment_requirements: Optional[Dict[str, Any]] = Field(
+        None, description="x402 payment requirements if payment is needed."
+    )
+    raw_task_data: Optional[Dict[str, Any]] = Field(
+        None, description="Raw A2A Task data, stored for payment re-submission."
+    )
+    session_id: Optional[str] = Field(
+        None, description="A2A session/context ID for conversation continuity."
+    )
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -71,6 +83,8 @@ class TaskManager:
     def __init__(self, agent_manager: AgentManager):
         self.tasks: Dict[str, StoredTask] = {}
         self.agent_manager = agent_manager
+        self.x402 = x402Utils()
+        self._wallet = None  # Lazy-initialized
 
     def get_task(self, task_id: str) -> Optional[StoredTask]:
         """저장된 작업 정보를 가져옵니다."""
@@ -254,9 +268,64 @@ class TaskManager:
 
             # Handle different response types
             if isinstance(response.root, SendMessageSuccessResponse):
+                result_data = response.root.result
+
+                # --- x402: detect payment_required (input_required + x402 metadata) ---
+                if isinstance(result_data, Task):
+                    payment_reqs = self.x402.get_payment_requirements(result_data)
+                    if (
+                        hasattr(result_data, "status")
+                        and hasattr(result_data.status, "state")
+                        and result_data.status.state == TaskState.input_required
+                        and payment_reqs
+                    ):
+                        logger.info(
+                            f"Agent {agent_url} requires x402 payment for task."
+                        )
+                        task_id = extract_task_id(result_data)
+                        if task_id:
+                            stored_task.agent_task_id = task_id
+                        # Extract context_id for session continuity
+                        context_id = getattr(result_data, "context_id", None) or getattr(result_data, "contextId", None)
+                        if context_id:
+                            stored_task.session_id = str(context_id)
+
+                        # Build payment info for the LLM/user
+                        accepts = payment_reqs.accepts if payment_reqs.accepts else []
+                        payment_info = []
+                        for opt in accepts:
+                            info = {
+                                "amount": opt.amount,
+                                "asset": opt.asset,
+                                "network": opt.network,
+                                "scheme": opt.scheme,
+                            }
+                            if opt.extra:
+                                info["token_name"] = getattr(opt.extra, "name", None)
+                            payment_info.append(info)
+
+                        stored_task.payment_requirements = payment_reqs.model_dump(
+                            mode="json", by_alias=True
+                        )
+                        stored_task.raw_task_data = result_data.model_dump(
+                            mode="json", by_alias=True
+                        )
+                        stored_task.update_status(
+                            "payment_required",
+                            {
+                                "request_status": "payment_required",
+                                "message": (
+                                    f"The agent requires x402 payment. "
+                                    f"Payment options: {payment_info}. "
+                                    f"Use approve_and_pay(task_id='{gateway_task_id}') to confirm payment."
+                                ),
+                                "payment_info": payment_info,
+                            },
+                        )
+                        return stored_task
+
                 status = "completed"
                 logger.info(f"Agent {agent_url} completed the task successfully.")
-                result_data = response.root.result
 
                 # Log result data structure for debugging
                 logger.debug(f"Result data type: {type(result_data).__name__}")
@@ -469,6 +538,116 @@ class TaskManager:
             # 작업은 백그라운드에서 계속 실행되며, 우리는 미리 만들어둔 'pending' 상태를 반환합니다.
             return pending_task.model_dump(mode="json")
 
+    async def send_payment(
+        self,
+        gateway_task_id: str,
+    ) -> Dict[str, Any]:
+        """
+        Signs and sends x402 payment for a task that is in 'payment_required' status.
+        Uses the stored raw_task_data and payment_requirements to sign and re-send.
+        """
+        stored_task = self.get_task(gateway_task_id)
+        if not stored_task:
+            return {"status": "error", "message": f"Task ID not found: {gateway_task_id}"}
+        if stored_task.status != "payment_required":
+            return {
+                "status": "error",
+                "message": f"Task is not awaiting payment. Current status: {stored_task.status}",
+            }
+        if not stored_task.raw_task_data or not stored_task.payment_requirements:
+            return {
+                "status": "error",
+                "message": "No payment data stored for this task.",
+            }
+
+        # Lazy-initialize wallet
+        if self._wallet is None:
+            from mcp_a2a_gateway.wallet import create_wallet
+            self._wallet = create_wallet()
+        if self._wallet is None:
+            return {
+                "status": "error",
+                "message": "Wallet not configured. Set TRON_PRIVATE_KEY env var.",
+            }
+
+        agent_info = self.agent_manager.get_agent(stored_task.agent_url)
+        if not agent_info:
+            return {
+                "status": "error",
+                "message": f"Agent not registered: {stored_task.agent_url}",
+            }
+
+        try:
+            # Reconstruct the Task object to extract payment requirements
+            raw_task = Task.model_validate(stored_task.raw_task_data)
+            payment_reqs = self.x402.get_payment_requirements(raw_task)
+            if not payment_reqs:
+                return {"status": "error", "message": "Cannot extract payment requirements."}
+
+            # Sign the payment
+            logger.info(f"Signing x402 payment for task {gateway_task_id}...")
+            signed_payload = await self._wallet.sign_payment(payment_reqs)
+
+            # Build metadata with signed payment
+            metadata = {
+                self.x402.PAYLOAD_KEY: signed_payload.model_dump(mode="json", by_alias=True),
+                self.x402.STATUS_KEY: PaymentStatus.PAYMENT_SUBMITTED.value,
+            }
+
+            # Re-send message with payment metadata
+            stored_task.update_status("paying", {"message": "Payment signed, sending to agent..."})
+
+            timeout_config = httpx.Timeout(MCP_REQUEST_TIMEOUT, connect=5.0)
+            async with httpx.AsyncClient(timeout=timeout_config) as http_client:
+                client = A2AClient(
+                    httpx_client=http_client, agent_card=agent_info.card
+                )
+                request = SendMessageRequest(
+                    id=gateway_task_id,
+                    params=MessageSendParams(
+                        message=Message(
+                            role="user",
+                            parts=[Part(root=TextPart(text="send_signed_payment_payload"))],
+                            messageId=str(uuid.uuid4()),
+                            taskId=stored_task.agent_task_id,
+                            contextId=stored_task.session_id,
+                            metadata=metadata,
+                        ),
+                    ),
+                )
+                response = await client.send_message(request)
+
+            # Process the payment response
+            updated_task = await self._process_agent_response(
+                response,
+                gateway_task_id,
+                stored_task.agent_url,
+                agent_info,
+                "send_signed_payment_payload",
+            )
+
+            # Extract tx_hash from receipt if available
+            if updated_task.status == "completed" and updated_task.raw_task_data:
+                try:
+                    result_task = Task.model_validate(updated_task.raw_task_data)
+                    receipt = self.x402.get_latest_receipt(result_task)
+                    if receipt:
+                        tx_hash = getattr(receipt, "transaction", None)
+                        if tx_hash and updated_task.result:
+                            updated_task.result["tx_hash"] = tx_hash
+                except Exception:
+                    pass
+
+            self.tasks[gateway_task_id] = updated_task
+            return updated_task.model_dump(mode="json")
+
+        except Exception as e:
+            logger.error(
+                f"Payment failed for task {gateway_task_id}: {e}", exc_info=True
+            )
+            stored_task.update_status("error", {"message": f"Payment failed: {str(e)}"})
+            return stored_task.model_dump(mode="json")
+
     async def get_task_result(self, task_id: str) -> Dict[str, Any]:
         """게이트웨이 task_id를 사용하여 태스크 결과를 폴링합니다."""
         stored_task = self.get_task(task_id)
@@ -480,7 +659,8 @@ class TaskManager:
     def get_task_list(
         self,
         status: Literal[
-            "all", "completed", "running", "error", "pending", "streaming", "cancelled"
+            "all", "completed", "running", "error", "pending", "streaming",
+            "cancelled", "payment_required", "paying",
         ] = "all",
         sort: Literal["Descending", "Ascending"] = "Descending",
         number: int = 10,

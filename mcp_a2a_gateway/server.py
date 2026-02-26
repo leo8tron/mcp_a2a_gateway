@@ -296,9 +296,43 @@ async def get_task_result(task_id: str, ctx: Context = None) -> Dict[str, Any]:
 
 
 @mcp.tool()
+async def approve_and_pay(task_id: str, ctx: Context = None) -> Dict[str, Any]:
+    """
+    Approves and executes x402 payment for a task that requires payment.
+
+    When a `send_message` call returns a status of 'payment_required', this
+    tool can be used to sign the payment with the configured wallet and
+    re-submit it to the agent. The wallet must be configured via the
+    TRON_PRIVATE_KEY environment variable.
+
+    Args:
+        task_id (str): The task_id of the task that is awaiting payment.
+                       This is the gateway task_id returned by `send_message`.
+        ctx (Context): The MCP context for logging.
+
+    Returns:
+        Dict[str, Any]: A dictionary containing the payment result, including
+                        the final task status and transaction hash on success.
+    """
+    try:
+        if ctx:
+            await ctx.info(f"Processing x402 payment for task: {task_id}")
+        result = await task_manager.send_payment(task_id)
+        if ctx:
+            status_val = result.get("status", "unknown")
+            await ctx.info(f"Payment result for task {task_id}: {status_val}")
+        return result
+    except Exception as e:
+        if ctx:
+            await ctx.error(f"Payment failed: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@mcp.tool()
 async def get_task_list(
     status: Literal[
-        "all", "completed", "running", "error", "pending", "streaming", "cancelled"
+        "all", "completed", "running", "error", "pending", "streaming",
+        "cancelled", "payment_required", "paying",
     ] = "all",
     sort: Literal["Descending", "Ascending"] = "Descending",
     number: int = 10,
@@ -309,7 +343,7 @@ async def get_task_list(
 
     Args:
         status (Literal["all", "completed", "running", "error", "pending",
-                         "streaming", "cancelled"]):
+                         "streaming", "cancelled", "payment_required", "paying"]):
             Filters tasks by their status. Defaults to "all".
         sort (Literal["Descending", "Ascending"]):
             Sorts tasks by their last update time. Defaults to

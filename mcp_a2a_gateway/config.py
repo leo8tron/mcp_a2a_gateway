@@ -14,6 +14,10 @@ MCP_TRANSPORT = os.environ.get("MCP_TRANSPORT", "stdio").lower()
 MCP_HOST = os.environ.get("MCP_HOST", "0.0.0.0")
 MCP_PORT = int(os.environ.get("MCP_PORT", 8000))
 MCP_PATH = os.environ.get("MCP_PATH", "/mcp")
+# --- x402 Payment Configuration ---
+TRON_PRIVATE_KEY = os.environ.get("TRON_PRIVATE_KEY", "")
+TRON_NETWORK = os.environ.get("TRON_NETWORK", "tron:nile")
+
 # --- File Paths for Persistence ---
 REGISTERED_AGENTS_FILE = os.path.join(DATA_DIR, "registered_agents.json")
 TASK_AGENT_MAPPING_FILE = os.path.join(DATA_DIR, "task_agent_mapping.json")

@@ -4,7 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 import httpx
 from a2a.client import A2ACardResolver
-from a2a.types import AgentCard
+from a2a.types import AgentCapabilities, AgentCard
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -28,19 +28,36 @@ class AgentManager:
 
     async def register_agent(self, url: str) -> Tuple[str, AgentInfo]:
         """A2ACardResolver를 사용하여 AgentCard를 가져오고 에이전트를 등록합니다."""
-        try:
-            async with httpx.AsyncClient() as http_client:
-                resolver = A2ACardResolver(httpx_client=http_client, base_url=url)
-                agent_card = await resolver.get_agent_card()
+        agent_card = None
+        async with httpx.AsyncClient() as http_client:
+            resolver = A2ACardResolver(httpx_client=http_client, base_url=url)
+            for path in ['/.well-known/agent.json', '/.well-known/agent-card.json']:
+                try:
+                    agent_card = await resolver.get_agent_card(relative_card_path=path)
+                    break
+                except Exception:
+                    continue
 
-            # url 필드 없이 AgentInfo 객체 생성
-            agent_info = AgentInfo(card=agent_card)
-            self.registered_agents[url] = agent_info
-            logger.info(f"Successfully registered agent: {agent_card.name}")
-            return url, agent_info
-        except Exception as e:
-            logger.error(f"Failed to register agent at {url}: {e}")
-            raise
+        if agent_card is None:
+            logger.warning(
+                f"Could not fetch AgentCard from {url}. "
+                f"Registering with a minimal fallback card."
+            )
+            agent_card = AgentCard(
+                name="Unknown Agent",
+                description="No description provided",
+                url=url,
+                version="1.0",
+                capabilities=AgentCapabilities(),
+                defaultInputModes=["text"],
+                defaultOutputModes=["text"],
+                skills=[],
+            )
+
+        agent_info = AgentInfo(card=agent_card)
+        self.registered_agents[url] = agent_info
+        logger.info(f"Successfully registered agent: {agent_card.name}")
+        return url, agent_info
 
     def unregister_agent(self, url: str) -> Optional[AgentInfo]:
         """에이전트 등록을 해제합니다."""
